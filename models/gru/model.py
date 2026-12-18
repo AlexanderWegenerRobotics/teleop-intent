@@ -103,6 +103,8 @@ DEFAULTS = dict(
     goals=None,
     goal_targets=None,
     pin_held=False,
+    cand_memory=False,
+    mem_hidden=32,
 )
 
 
@@ -113,7 +115,7 @@ if _TORCH:
 
         def __init__(self, d_arm: int, d_cand: int, hidden: int = 64, layers: int = 1,
                      dropout: float = 0.1, cand_hidden: int = 32, memoryless: bool = False,
-                     n_phases: int = Phase.N_CLASSES):
+                     n_phases: int = Phase.N_CLASSES, cand_memory: bool = False, mem_hidden: int = 32):
             super().__init__()
             self.d_arm, self.d_cand, self.hidden, self.layers = d_arm, d_cand, hidden, layers
             # MEMORYLESS ABLATION. The shuffled-feature control answers "are the
@@ -146,14 +148,24 @@ if _TORCH:
             self.tgt_c = nn.Linear(d_cand, cand_hidden, bias=True)
             self.tgt_v = nn.Linear(cand_hidden, 1, bias=False)
             self.null_head = nn.Linear(hidden, 1)
+            self.cand_memory = bool(cand_memory) and not memoryless
+            self.mem_hidden = int(mem_hidden)
+            if self.cand_memory:
+                self.mem_in = nn.Linear(d_cand + 1, cand_hidden)
+                self.mem_gru = nn.GRU(cand_hidden + hidden, self.mem_hidden, batch_first=True)
+                self.tgt_m = nn.Linear(self.mem_hidden, cand_hidden, bias=False)
 
         def forward(self, arm, cand, mask, h0=None):
             """arm [B,T,d_arm]; cand [B,T,n,d_cand]; mask [B,T,n] bool.
 
             Returns (phase_logits [B,T,5], target_logits [B,T,n+1], h_T).
             The null state is the LAST column of target_logits, matching the
-            sticky filter's convention so downstream code is shared.
+            sticky filter's convention so downstream code is shared. With
+            cand_memory, h is the pair (global [layers,B,H], per-candidate [B,n,M]).
             """
+            hm0 = None
+            if self.cand_memory and isinstance(h0, tuple):
+                h0, hm0 = h0
             z = torch.tanh(self.inp(arm))
             if self.memoryless:
                 B, T, H = z.shape
@@ -169,7 +181,17 @@ if _TORCH:
             phase_logits = self.phase_head(out)
 
             # [B,T,1,C] + [B,T,n,C] broadcast -> one score per candidate
-            joint = torch.tanh(self.tgt_h(out).unsqueeze(2) + self.tgt_c(cand))
+            pre = self.tgt_h(out).unsqueeze(2) + self.tgt_c(cand)
+            if self.cand_memory:
+                B, T, n, _ = cand.shape
+                x = torch.cat([torch.tanh(self.mem_in(torch.cat([cand, mask.unsqueeze(-1).to(cand.dtype)], -1))),
+                               out.unsqueeze(2).expand(B, T, n, out.shape[-1])], -1)
+                x = x.permute(0, 2, 1, 3).reshape(B * n, T, -1)
+                m, hmT = self.mem_gru(x, None if hm0 is None else hm0.reshape(1, B * n, -1))
+                m = m.reshape(B, n, T, -1).permute(0, 2, 1, 3)
+                pre = pre + self.tgt_m(self.drop(m))
+                hT = (hT, hmT.reshape(B, n, -1))
+            joint = torch.tanh(pre)
             cand_logits = self.tgt_v(joint).squeeze(-1)                    # [B,T,n]
             # -1e9, not finfo.min. Both drive the softmax to exactly zero, but
             # finfo.min (-3.4e38) is one subtraction away from overflowing to
@@ -289,7 +311,9 @@ class GRUIntentModel(TrainableIntentModel):
         self.net = IntentGRU(d_arm, d_cand, hidden=c["hidden"], layers=c["layers"],
                              dropout=c["dropout"], cand_hidden=c["cand_hidden"],
                              memoryless=bool(c.get("memoryless", False)),
-                             n_phases=int(c.get("n_phases") or Phase.N_CLASSES))
+                             n_phases=int(c.get("n_phases") or Phase.N_CLASSES),
+                             cand_memory=bool(c.get("cand_memory", False)),
+                             mem_hidden=int(c.get("mem_hidden", 32)))
 
     def save(self, path: str) -> None:
         _require_torch()

@@ -234,10 +234,10 @@ def _need_torch():
     raise Skipped("torch not installed")
 
 
-def _net(d_arm=6, d_cand=4, hidden=16):
+def _net(d_arm=6, d_cand=4, hidden=16, cand_memory=False):
     from models.gru.model import IntentGRU
     torch.manual_seed(0)
-    net = IntentGRU(d_arm, d_cand, hidden=hidden, dropout=0.0, cand_hidden=8)
+    net = IntentGRU(d_arm, d_cand, hidden=hidden, dropout=0.0, cand_hidden=8, cand_memory=cand_memory, mem_hidden=8)
     net.eval()
     return net
 
@@ -325,6 +325,39 @@ def test_null_state_survives_when_every_candidate_is_masked():
         p = torch.softmax(tl, -1)
     assert torch.isfinite(p).all()
     assert torch.allclose(p[..., -1], torch.ones_like(p[..., -1]), atol=1e-5)
+
+
+def test_cand_memory_sequence_equals_stepping_and_is_causal():
+    """Per-candidate memory keeps the causality contract: whole-sequence forward equals stepping with (h, m)."""
+    _need_torch()
+    net = _net(cand_memory=True)
+    arm, cand, mask = _batch()
+    mask[0, 5:9, 1] = False
+    with torch.no_grad():
+        pl_seq, tl_seq, hT = net(arm, cand, mask)
+        h, pl_step, tl_step = None, [], []
+        for t in range(arm.shape[1]):
+            p, q, h = net(arm[:, t:t + 1], cand[:, t:t + 1], mask[:, t:t + 1], h)
+            pl_step.append(p); tl_step.append(q)
+        cand2 = cand.clone(); cand2[0, -1] += 5.0
+        _, tl_fut, _ = net(arm, cand2, mask)
+    assert isinstance(hT, tuple) and hT[1].shape == (1, 3, 8)
+    assert torch.allclose(pl_seq, torch.cat(pl_step, 1), atol=1e-5)
+    assert torch.allclose(tl_seq, torch.cat(tl_step, 1), atol=1e-5)
+    assert torch.allclose(tl_seq[:, :-1], tl_fut[:, :-1], atol=1e-6)
+
+
+def test_cand_memory_is_permutation_equivariant():
+    """Each candidate's memory follows that candidate when the candidates are reordered."""
+    _need_torch()
+    net = _net(cand_memory=True)
+    arm, cand, mask = _batch(T=8, n=4)
+    perm = [2, 0, 3, 1]
+    with torch.no_grad():
+        _, t1, _ = net(arm, cand, mask)
+        _, t2, _ = net(arm, cand[:, :, perm], mask[:, :, perm])
+    assert torch.allclose(t1[..., perm], t2[..., :4], atol=1e-5)
+    assert torch.allclose(t1[..., -1], t2[..., -1], atol=1e-5)
 
 
 def test_model_can_overfit_a_tiny_deterministic_dataset():

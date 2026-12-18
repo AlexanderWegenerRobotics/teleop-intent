@@ -59,7 +59,8 @@ TRAIN_DEFAULTS = dict(
     epochs=60, lr=2e-3, weight_decay=1e-4, tbptt=256, grad_clip=1.0,
     target_loss_weight=1.0, patience=12, seed=0, phase_class_weight="inverse",
     checkpoint_path=None,   # written on every val improvement; see fit_model
-    gaze_dropout=0.0, gaze_dropout_span=15, select="best",
+    device="auto",
+    gaze_dropout=0.0, gaze_dropout_span=15, gaze_dropout_phases=None, gaze_dropout_invalid=0.5, select="best",
 )
 
 _PX = [CANDIDATE_FEATURE_NAMES.index("px_u"), CANDIDATE_FEATURE_NAMES.index("px_v")]
@@ -303,20 +304,25 @@ class GazeDropout:
     applied to val/test or at runtime.
     """
 
-    def __init__(self, p: float, span: int, cand_names: list[str], seed: int = 0):
+    def __init__(self, p: float, span: int, cand_names: list[str], seed: int = 0, phases=None,
+                 p_invalid: float = 0.5):
         self.p, self.span, self.cand_names = float(p), max(1, int(span)), cand_names
+        self.phases = None if not phases else np.asarray(sorted(phases), dtype=np.int64)
+        self.p_invalid = float(p_invalid)
         self.rng = np.random.default_rng(seed)
 
     def apply(self, d: dict) -> tuple[np.ndarray, np.ndarray]:
-        """Returns (arm, cand) for one sequence with fresh corruption."""
+        """Returns (arm, cand) for one sequence with fresh corruption; with phases, spans start only in those phases."""
         T, n = d["cand_uv"].shape[:2]
         gaze, valid = d["gaze"].copy(), d["gaze_valid"].copy()
-        for _ in range(self.rng.binomial(T, self.p / self.span)):
-            s = int(self.rng.integers(T))
+        starts = np.arange(T) if self.phases is None else np.flatnonzero(np.isin(d["phase"], self.phases)
+                                                                         & (d["target"] >= 0))
+        for _ in range(self.rng.binomial(len(starts), self.p / self.span) if len(starts) else 0):
+            s = int(self.rng.choice(starts))
             e = min(T, s + (int(self.rng.integers(self.span // 2, self.span + self.span // 2 + 1))
                             if self.span > 1 else 1))
             pick = d["visible"][s] & (np.arange(n) != d["target"][s])
-            if self.rng.random() < 0.5 or not pick.any():
+            if self.rng.random() < self.p_invalid or not pick.any():
                 valid[s:e] = False
                 continue
             k = int(self.rng.choice(np.flatnonzero(pick)))
@@ -390,7 +396,9 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
     d_arm = train_data[0]["arm"].shape[1]
     d_cand = train_data[0]["cand"].shape[2]
     model.build(d_arm, d_cand)
-    net = model.net
+    dev = _resolve_device(str(cfg.get("device", "auto")))
+    net = model.net.to(dev)
+    print(f"  training on {dev}")
     n_ph = model.n_phases
     check_label_range(train_data + list(val_data or []), n_ph)
 
@@ -399,7 +407,7 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
         f"{Phase.NAMES[i]}={int(counts[i])}" for i in range(n_ph)))
     print("  phase loss weights: " + "  ".join(
         f"{Phase.NAMES[i]}={w[i]:.2f}" for i in range(n_ph)))
-    weight = torch.as_tensor(w, dtype=torch.float32)
+    weight = torch.as_tensor(w, dtype=torch.float32, device=dev)
 
     opt = torch.optim.AdamW(net.parameters(), lr=float(cfg["lr"]),
                             weight_decay=float(cfg["weight_decay"]))
@@ -416,8 +424,12 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
     if float(cfg["gaze_dropout"]) > 0:
         dropout = GazeDropout(cfg["gaze_dropout"], cfg["gaze_dropout_span"],
                               candidate_feature_names(cfg.get("rich", False), bool(cfg.get("goal_targets"))),
-                              seed=int(cfg["seed"]))
-        print(f"  gaze dropout p={cfg['gaze_dropout']} span={cfg['gaze_dropout_span']} (train split only)")
+                              seed=int(cfg["seed"]), phases=cfg.get("gaze_dropout_phases"),
+                              p_invalid=float(cfg.get("gaze_dropout_invalid", 0.5)))
+        ph = cfg.get("gaze_dropout_phases")
+        print(f"  gaze dropout p={cfg['gaze_dropout']} span={cfg['gaze_dropout_span']} "
+              f"invalid share={cfg.get('gaze_dropout_invalid', 0.5)} "
+              f"phases={[Phase.NAMES[i] for i in ph] if ph else 'all'} (train split only)")
     select_last = cfg["select"] == "last"
 
     def tensors(d):
@@ -429,11 +441,11 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
         arm = (arm0 - model.norm_mean) / model.norm_std
         cand = (cand0 - model.cand_mean) / model.cand_std
         tgt_idx, _bad = target_index_masked(d["target"], d["mask"])
-        out = (torch.as_tensor(arm[None], dtype=torch.float32),
-               torch.as_tensor(cand[None], dtype=torch.float32),
-               torch.as_tensor(d["mask"][None], dtype=torch.bool),
-               torch.as_tensor(d["phase"][None], dtype=torch.long),
-               torch.as_tensor(tgt_idx[None], dtype=torch.long))
+        out = (torch.as_tensor(arm[None], dtype=torch.float32, device=dev),
+               torch.as_tensor(cand[None], dtype=torch.float32, device=dev),
+               torch.as_tensor(d["mask"][None], dtype=torch.bool, device=dev),
+               torch.as_tensor(d["phase"][None], dtype=torch.long, device=dev),
+               torch.as_tensor(tgt_idx[None], dtype=torch.long, device=dev))
         _cache[key] = out
         return out
 
@@ -452,7 +464,7 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
                 idx, bad = target_index_masked(d["target"], d["mask"])
                 scorable = (d["target"] != NULL_TARGET) & ~bad
                 if scorable.any():
-                    tgt_ok += int((tl[0].argmax(-1).numpy()[scorable] == idx[scorable]).sum())
+                    tgt_ok += int((tl[0].argmax(-1).cpu().numpy()[scorable] == idx[scorable]).sum())
                     tgt_n += int(scorable.sum())
         m = classification_metrics(true, pred, n_ph)
         m["target_accuracy"] = tgt_ok / max(tgt_n, 1)
@@ -501,7 +513,7 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
                     # Detach between chunks: the hidden state still flows forward
                     # unbroken (as it must, to match deployment) but the gradient
                     # does not reach back into the previous chunk.
-                    h = h.detach()
+                    h = tuple(x.detach() for x in h) if isinstance(h, tuple) else h.detach()
                     loss_p = F.cross_entropy(pl.reshape(-1, n_ph),
                                              ph[:, s:e].reshape(-1), weight=weight)
                     # ignore_index drops frames whose labelled target the mask
@@ -510,7 +522,7 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
                     loss_t = F.cross_entropy(tl.reshape(-1, tl.shape[-1]), tg[:, s:e].reshape(-1),
                                              ignore_index=IGNORE_INDEX)
                     if not torch.isfinite(loss_t):
-                        loss_t = torch.zeros((), dtype=loss_p.dtype)
+                        loss_t = torch.zeros((), dtype=loss_p.dtype, device=dev)
                     loss = loss_p + float(cfg["target_loss_weight"]) * loss_t
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
@@ -563,7 +575,7 @@ def fit_model(model: GRUIntentModel, train_data: list[dict], val_data: list[dict
         # key was pressed.
         net.load_state_dict(best["state"])
         print(f"  restored epoch {best['epoch']} (val macro F1 {best['macro_f1']:.3f})")
-    net.eval()
+    net.cpu().eval()
     if interrupted:
         # Recorded in the checkpoint via config, so a checkpoint that stopped
         # early is identifiable months later without consulting a shell log.
@@ -620,6 +632,22 @@ def shuffle_features_in_time(data: list[dict], seed: int = 0) -> list[dict]:
     return out
 
 
+def _resolve_device(name: str):
+    """'auto' -> cuda when available, else cpu; anything else is passed to torch.device."""
+    import torch
+    if name == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(name)
+
+
+def _phase_ids(names) -> list[int] | None:
+    """Phase names (case-insensitive) -> Phase indices, or None."""
+    if not names:
+        return None
+    lookup = {v.lower(): k for k, v in Phase.NAMES.items()}
+    return [lookup[n.lower()] for n in names]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     task_config.add_dataset_args(ap)
@@ -637,6 +665,7 @@ def main():
     ap.add_argument("--num-threads", type=int, default=None,
                     help="cap torch CPU threads; try 4-8, the default one-per-core often "
                          "costs more in synchronisation than it saves on a net this small")
+    ap.add_argument("--device", default="auto", help="auto (cuda if available), cpu or cuda; inference stays on CPU")
     ap.add_argument("--phase-class-weight", default="inverse", choices=["inverse", "sqrt", "none"])
     ap.add_argument("--rich", action="store_true",
                     help="add candidate features the HMM never had; off by default so the "
@@ -650,6 +679,13 @@ def main():
                          "candidate than the label); 0 = off. Train split only")
     ap.add_argument("--gaze-dropout-span", type=int, default=TRAIN_DEFAULTS["gaze_dropout_span"],
                     help="mean length of a corrupted stretch in frames; 1 = independent per frame")
+    ap.add_argument("--gaze-dropout-phases", nargs="*", default=None,
+                    help="phase names a corrupted span may start in (e.g. approach grasp); default all frames")
+    ap.add_argument("--gaze-dropout-invalid", type=float, default=0.5,
+                    help="share of corrupted spans that mark gaze invalid; the rest move it onto another candidate")
+    ap.add_argument("--cand-memory", action="store_true",
+                    help="per-candidate recurrent state in the target head, so evidence for one candidate persists")
+    ap.add_argument("--mem-hidden", type=int, default=32)
     ap.add_argument("--select", default="best", choices=["best", "last"],
                     help="best = restore the best val macro F1 epoch (early stopping); last = train exactly "
                          "--epochs and keep the final weights (for seed comparisons)")
@@ -663,9 +699,11 @@ def main():
                held_exclusion_phases=ds["held_exclusion_phases"], goals=ds["goals"],
                goal_targets=ds["goal_targets"], epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
                tbptt=args.tbptt, patience=args.patience, seed=args.seed,
-               phase_class_weight=args.phase_class_weight, num_threads=args.num_threads,
+               phase_class_weight=args.phase_class_weight, num_threads=args.num_threads, device=args.device,
                pin_held=ds["pin_held"], gaze_dropout=args.gaze_dropout,
                gaze_dropout_span=args.gaze_dropout_span, select=args.select,
+               gaze_dropout_phases=_phase_ids(args.gaze_dropout_phases), gaze_dropout_invalid=args.gaze_dropout_invalid,
+               cand_memory=args.cand_memory, mem_hidden=args.mem_hidden,
                # Lets fit_model write the best model as it goes, so Ctrl-C or a
                # crash never costs more than the epochs since the last
                # improvement.
